@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "axonyx-runtime"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "argon2",
  "axonyx-core",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-axonyx"
-version = "0.8.15"
+version = "0.8.16"
 dependencies = [
  "anyhow",
  "axonyx-core",
