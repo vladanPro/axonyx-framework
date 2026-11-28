@@ -91,6 +91,33 @@ media type and bytes in both dev and compiled production. Use the three
 release overrides together to check another published combination before
 changing the defaults. Use `-Profile baseline` to reproduce the older toolchain.
 
+## SQLite local environment patch
+
+Release `axonyx-runtime 0.9.1` first, then `cargo-axonyx 0.8.16` after the
+Runtime is available on crates.io. Core stays at `0.9.0`. The workspace
+scaffolder default follows the new Runtime, but the published
+`create-axonyx 0.8.10` is not republished. Run both repositories' main CI
+before publishing their respective packages.
+
+For registry acceptance, install `create-axonyx 0.8.10` and
+`cargo-axonyx 0.8.16` with `--locked` in a separate tool directory and
+create a new project outside the checkout:
+
+```bash
+create-axonyx sqlite-smoke --yes --template minimal --runtime-version 0.9.1
+cd sqlite-smoke
+cargo update -p axonyx-runtime --precise 0.9.1
+```
+
+Verify the lockfile resolves the runtime from crates.io, not Git or a local
+path. Leave the generated `.env` on `memory` and configure direct SQLite
+only in `.env.local` using `AX_SECRET_DB_DIALECT=sqlite` and
+`AX_SECRET_DB_URL=sqlite://posts.db`. Run `cargo ax db migrate`,
+`cargo ax db pull`, `cargo ax check`, and `cargo ax run dev`. Open the
+home page before using the form, verify the empty-title error, and save a
+draft. Verify the draft on both `/posts` and `GET /api/posts` before and
+after restarting dev. Do not promote the docs pins until this passes.
+
 Before publishing, `main` should be green in GitHub Actions.
 
 The framework CI currently checks:
