@@ -27,6 +27,7 @@ $stderr = Join-Path $WorkDir "server.err.log"
 $originalDbDriver = $env:AX_SECRET_DB_DRIVER
 $originalDbDialect = $env:AX_SECRET_DB_DIALECT
 $originalDbUrl = $env:AX_SECRET_DB_URL
+$originalDbTransport = $env:AX_SECRET_DB_TRANSPORT
 
 function Invoke-SmokeRequest {
   param(
@@ -134,6 +135,56 @@ function Invoke-SmokeRequest {
   }
 }
 
+function Assert-SqliteDraft {
+  param([string] $BaseUrl, [string] $Title)
+
+  $response = Invoke-SmokeRequest -Url "$BaseUrl/api/posts" -ExpectHeader "Content-Type" -ExpectHeaderValue "application/json"
+  $posts = ConvertFrom-Json -InputObject $response.Body -NoEnumerate
+  if ($posts -isnot [array]) { throw "Expected an array of SQLite rows, not a query preview" }
+  $saved = @($posts | Where-Object { $_.title -eq $Title })
+  if ($saved.Count -ne 1 -or $saved[0].status -ne "draft") {
+    throw "Expected exactly one saved SQLite draft named '$Title'"
+  }
+  Invoke-SmokeRequest -Url "$BaseUrl/posts" -Expect ([regex]::Escape($Title)) | Out-Null
+}
+
+function Start-SmokeServer {
+  param([string] $Mode)
+  $args = @(
+    "run", "--locked", "--manifest-path", (Join-Path $frameworkRoot "Cargo.toml"),
+    "-p", "cargo-axonyx", "--bin", "cargo-axonyx", "--",
+    "run", $Mode, "--host", "127.0.0.1", "--port", "$Port"
+  )
+  $windowOptions = @{}
+  if ($IsWindows) { $windowOptions.WindowStyle = "Hidden" }
+  Start-Process -FilePath "cargo" -ArgumentList $args -WorkingDirectory $appRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru @windowOptions
+}
+
+function Wait-SmokeServer {
+  param([Diagnostics.Process] $Process, [string] $BaseUrl)
+  for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    Start-Sleep -Milliseconds 300
+    if ($Process.HasExited) {
+      throw "Server exited early. stdout: $(Get-Content -LiteralPath $stdout -Raw) stderr: $(Get-Content -LiteralPath $stderr -Raw)"
+    }
+    try {
+      Invoke-SmokeRequest -Url "$BaseUrl/" -Expect "Axonyx" | Out-Null
+      return
+    } catch { }
+  }
+  throw "Server did not respond at $BaseUrl"
+}
+
+function Stop-SmokeServer {
+  param([Diagnostics.Process] $Process)
+  if (!$Process) { return }
+  if (!$Process.HasExited) {
+    $Process.Kill($true)
+    if (!$Process.WaitForExit(5000)) { throw "Smoke server did not stop" }
+  }
+  $Process.Dispose()
+}
+
 function Invoke-TemplateRouteChecks {
   param(
     [Parameter(Mandatory = $true)]
@@ -168,10 +219,7 @@ function Invoke-TemplateRouteChecks {
   $headers = @{ Accept = "application/ax-patch+json"; Origin = $BaseUrl }
   Invoke-SmokeRequest -Url $action -Method POST -Body "title=&excerpt=Invalid&status=draft" -Headers $headers -ExpectedStatus 422 -Expect "Enter a title" | Out-Null
   Invoke-SmokeRequest -Url $action -Method POST -Body "title=Smoke+Action&excerpt=Action+body&status=draft" -Headers $headers -ExpectedStatus 200 -Expect '"ok":\s*true' | Out-Null
-  $posts = (Invoke-SmokeRequest -Url "$BaseUrl/api/posts").Body | ConvertFrom-Json
-  $saved = @($posts | Where-Object { $_.title -eq "Smoke Action" -and $_.status -eq "draft" })
-  if ($saved.Count -ne 1) { throw "Expected one saved SQLite draft" }
-  Invoke-SmokeRequest -Url "$BaseUrl/posts" -ExpectedStatus 200 -Expect "Smoke Action" | Out-Null
+  Assert-SqliteDraft -BaseUrl $BaseUrl -Title "Smoke Action"
 }
 
 function Invoke-OversizedHeaderSmoke {
@@ -299,9 +347,18 @@ try {
   try {
     Push-Location $appRoot
     if ($Template -eq "minimal") {
-      $env:AX_SECRET_DB_DRIVER = "sqlite"
-      $env:AX_SECRET_DB_DIALECT = "sqlite"
-      $env:AX_SECRET_DB_URL = "sqlite://posts.db"
+      $env:AX_SECRET_DB_DRIVER = $null
+      $env:AX_SECRET_DB_DIALECT = $null
+      $env:AX_SECRET_DB_URL = $null
+      $env:AX_SECRET_DB_TRANSPORT = $null
+      if ((Get-Content -LiteralPath ".env") -notcontains "AX_SECRET_DB_DIALECT=memory") {
+        throw "Expected the scaffold's memory default in .env"
+      }
+      Set-Content -LiteralPath ".env.local" -Value @(
+        "AX_SECRET_DB_DIALECT=sqlite"
+        "AX_SECRET_DB_URL=sqlite://posts.db"
+        "AX_SECRET_DB_TRANSPORT=direct"
+      )
       $manifest = Join-Path $frameworkRoot "Cargo.toml"
       foreach ($step in @("migrate", "pull")) {
         cargo run --locked --manifest-path $manifest -p cargo-axonyx --bin cargo-axonyx -- db $step
@@ -318,50 +375,14 @@ try {
     Pop-Location
   }
 
-  $args = @(
-    "run",
-    "--manifest-path",
-    (Join-Path $frameworkRoot "Cargo.toml"),
-    "-p",
-    "cargo-axonyx",
-    "--bin",
-    "cargo-axonyx",
-    "--",
-    "run",
-    "start",
-    "--host",
-    "127.0.0.1",
-    "--port",
-    "$Port"
-  )
-
   if ($Template -ne "minimal") {
     $env:AX_SECRET_DB_DRIVER = "memory"
     $env:AX_SECRET_DB_DIALECT = "memory"
   }
-  $windowOptions = @{}
-  if ($IsWindows) { $windowOptions.WindowStyle = "Hidden" }
-  $serverProcess = Start-Process -FilePath "cargo" -ArgumentList $args -WorkingDirectory $appRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru @windowOptions
-
   $baseUrl = "http://127.0.0.1:$Port"
   $url = "$baseUrl/"
-  $ready = $false
-  for ($attempt = 0; $attempt -lt 30; $attempt++) {
-    Start-Sleep -Milliseconds 300
-    try {
-      Invoke-SmokeRequest -Url $url -ExpectedStatus 200 -Expect "Axonyx" | Out-Null
-      $ready = $true
-      break
-    } catch {
-      if ($serverProcess.HasExited) {
-        throw "Production server exited early. stdout: $(Get-Content -LiteralPath $stdout -Raw) stderr: $(Get-Content -LiteralPath $stderr -Raw)"
-      }
-    }
-  }
-
-  if (!$ready) {
-    throw "Production server did not respond at $url"
-  }
+  $serverProcess = Start-SmokeServer -Mode start
+  Wait-SmokeServer -Process $serverProcess -BaseUrl $baseUrl
 
   Invoke-TemplateRouteChecks -BaseUrl $baseUrl -Template $Template
   Invoke-SmokeRequest -Url "$baseUrl/" -ExpectedStatus 200 -ExpectHeader "X-Content-Type-Options" -ExpectHeaderValue "nosniff" | Out-Null
@@ -423,11 +444,28 @@ try {
 
   Write-Host "Axonyx production server smoke passed."
   Write-Host "  url: $url"
-} finally {
-  if ($null -ne $serverProcess -and -not $serverProcess.HasExited) {
-    Stop-Process -Id $serverProcess.Id
-    $serverProcess.WaitForExit(5000) | Out-Null
+  if ($Template -eq "minimal") {
+    Stop-SmokeServer -Process $serverProcess
+    $serverProcess = $null
+    $serverProcess = Start-SmokeServer -Mode dev
+    Wait-SmokeServer -Process $serverProcess -BaseUrl $baseUrl
+    Assert-SqliteDraft -BaseUrl $baseUrl -Title "Smoke Action"
+    $action = "$baseUrl/__axonyx/action?path=%2Fposts&name=CreatePost"
+    $headers = @{ Accept = "application/ax-patch+json"; Origin = $baseUrl }
+    Invoke-SmokeRequest -Url $action -Method POST -Body "title=&excerpt=Invalid" -Headers $headers -ExpectedStatus 422 -Expect "Enter a title" | Out-Null
+    Invoke-SmokeRequest -Url $action -Method POST -Body "title=Dev+SQLite+Draft&excerpt=Persisted" -Headers $headers -Expect '"ok":\s*true' | Out-Null
+    Invoke-SmokeRequest -Url "$baseUrl/" -Expect "Axonyx" | Out-Null
+    Assert-SqliteDraft -BaseUrl $baseUrl -Title "Dev SQLite Draft"
+
+    Stop-SmokeServer -Process $serverProcess
+    $serverProcess = $null
+    $serverProcess = Start-SmokeServer -Mode dev
+    Wait-SmokeServer -Process $serverProcess -BaseUrl $baseUrl
+    Assert-SqliteDraft -BaseUrl $baseUrl -Title "Dev SQLite Draft"
+    Write-Host "Minimal dev SQLite smoke passed (.env.local precedence, API/page parity, restart)."
   }
+} finally {
+  Stop-SmokeServer -Process $serverProcess
 
   Set-Location $originalLocation
 
@@ -446,6 +484,7 @@ try {
   } else {
     $env:AX_SECRET_DB_URL = $originalDbUrl
   }
+  $env:AX_SECRET_DB_TRANSPORT = $originalDbTransport
 
   if ($ownsWorkDir -and (Test-Path -LiteralPath $WorkDir)) {
     $resolved = Resolve-Path $WorkDir
