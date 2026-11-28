@@ -94,9 +94,10 @@ changing the defaults. Use `-Profile baseline` to reproduce the older toolchain.
 ## SQLite local environment patch
 
 Release `axonyx-runtime 0.9.1` first, then `cargo-axonyx 0.8.16` after the
-Runtime is available on crates.io. Core and the scaffolder stay at `0.9.0`
-and `0.8.10`, respectively. Run both repositories' main CI before publishing
-their respective packages.
+Runtime is available on crates.io. Core stays at `0.9.0`. The workspace
+scaffolder default follows the new Runtime, but the published
+`create-axonyx 0.8.10` is not republished. Run both repositories' main CI
+before publishing their respective packages.
 
 For registry acceptance, install `create-axonyx 0.8.10` and
 `cargo-axonyx 0.8.16` with `--locked` in a separate tool directory and
