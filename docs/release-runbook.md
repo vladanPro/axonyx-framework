@@ -84,17 +84,18 @@ registry dependencies before publishing them. Do not publish macros or UI.
 
 The initial registry run found that CLI `0.8.14` served WASM as
 `application/octet-stream` in compiled production. CLI `0.8.15` fixes that.
-The default `scripts/smoke-registry-beta.ps1` run now checks the verified
-registry combination: scaffold `0.8.10`, CLI `0.8.15`, and Runtime `0.9.0`.
-Its `reactive-table` profile checks page metadata, table HTML, and the WASM
+The initial passing combination was scaffold `0.8.10`, CLI `0.8.15`,
+and Runtime `0.9.0`. The default registry smoke's `reactive-table`
+profile checks page metadata, table HTML, and the WASM
 media type and bytes in both dev and compiled production. Use the three
 release overrides together to check another published combination before
 changing the defaults. Use `-Profile baseline` to reproduce the older toolchain.
 
 ## SQLite local environment patch
 
-Release `axonyx-runtime 0.9.1` first, then `cargo-axonyx 0.8.16` after the
-Runtime is available on crates.io. Core stays at `0.9.0`. The workspace
+The published patch sequence was `axonyx-runtime 0.9.1` first, then
+`cargo-axonyx 0.8.16` after Runtime was available on crates.io.
+Core stays at `0.9.0`. The workspace
 scaffolder default follows the new Runtime, but the published
 `create-axonyx 0.8.10` is not republished. Run both repositories' main CI
 before publishing their respective packages.
@@ -116,7 +117,8 @@ only in `.env.local` using `AX_SECRET_DB_DIALECT=sqlite` and
 `cargo ax db pull`, `cargo ax check`, and `cargo ax run dev`. Open the
 home page before using the form, verify the empty-title error, and save a
 draft. Verify the draft on both `/posts` and `GET /api/posts` before and
-after restarting dev. Do not promote the docs pins until this passes.
+after restarting dev. This passed with the published packages and the
+registry smoke and quickstart now use these pins.
 
 Before publishing, `main` should be green in GitHub Actions.
 

@@ -44,7 +44,7 @@ Generated apps consume the runtime and UI packages through crates.io by default:
 
 ```toml
 [dependencies]
-axonyx-runtime = "0.9.0"
+axonyx-runtime = "0.9.1"
 axonyx-ui = "0.0.86"
 ```
 
@@ -54,7 +54,7 @@ Install the public CLI tools:
 
 ```bash
 cargo install create-axonyx --version 0.8.10 --locked
-cargo install cargo-axonyx --version 0.8.15 --locked
+cargo install cargo-axonyx --version 0.8.16 --locked
 ```
 
 Install the published language server with `cargo install axonyx-lsp`, or use
@@ -63,7 +63,7 @@ Install the published language server with `cargo install axonyx-lsp`, or use
 Create and run a site:
 
 ```bash
-create-axonyx my-site --yes --template site
+create-axonyx my-site --yes --template site --runtime-version 0.9.1
 cd my-site
 cargo ax run dev
 ```
