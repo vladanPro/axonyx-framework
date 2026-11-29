@@ -7,14 +7,15 @@ This is the practical starting point for Axonyx development today.
 For a new project, install the published CLI tools:
 
 ```bash
-cargo install create-axonyx --version 0.8.9 --locked
-cargo install cargo-axonyx --version 0.8.13 --locked
-create-axonyx my-app --yes --template site
+cargo install create-axonyx --version 0.8.10 --locked
+cargo install cargo-axonyx --version 0.8.16 --locked
+create-axonyx my-app --yes --template site --runtime-version 0.9.1
 ```
 
 The default starter uses published crates.io packages. You do not need to clone
 the framework repository or initialize its runtime submodule.
-This tested scaffold uses Axonyx Runtime 0.8.7 and Foundry UI 0.0.86.
+The explicit runtime flag selects the tested Axonyx Runtime 0.9.1 instead
+of the published scaffolder's 0.9.0 default. Foundry UI remains 0.0.86.
 
 Then:
 
@@ -180,7 +181,7 @@ The default scaffold flow uses `--runtime-source registry`.
   - test an unreleased runtime branch
 
 ```bash
-create-axonyx my-app --yes
+create-axonyx my-app --yes --runtime-version 0.9.1
 ```
 
 ## First Useful Variants
@@ -188,20 +189,40 @@ create-axonyx my-app --yes
 Minimal starter:
 
 ```bash
-create-axonyx my-app --yes --template minimal
+create-axonyx my-app --yes --template minimal --runtime-version 0.9.1
 ```
 
 Site starter:
 
 ```bash
-create-axonyx my-site --yes --template site
+create-axonyx my-site --yes --template site --runtime-version 0.9.1
 ```
 
 Docs starter:
 
 ```bash
-create-axonyx my-docs --yes --template docs
+create-axonyx my-docs --yes --template docs --runtime-version 0.9.1
 ```
+
+## Save Your First Post With SQLite
+
+In the `minimal` project, leave the generated `.env` on `memory` and set
+these local overrides in `.env.local` (unless you set the same keys in your shell):
+
+```dotenv
+AX_SECRET_DB_DIALECT=sqlite
+AX_SECRET_DB_URL=sqlite://posts.db
+```
+
+```bash
+cargo ax db migrate
+cargo ax db pull
+cargo ax run dev
+```
+
+Create a post on `/posts`, then open `/api/posts` to see that row as JSON.
+Restarting the server will not remove the draft. This is an unauthenticated
+local demo; do not deploy it as written.
 
 ## What You Get
 

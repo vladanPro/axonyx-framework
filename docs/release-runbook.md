@@ -65,10 +65,60 @@ Published Runtime 0.8.7 uses the patched `webpki-roots 1.0.12` trust store.
 The published tools `create-axonyx 0.8.9` and `cargo-axonyx 0.8.13`
 adopt Runtime 0.8.7 for new apps, preview, and upgrade. Core remains at 0.8.6.
 The locked CLI also resolves its HTTPS client to the same patched trust store.
-The registry-only acceptance run passed with these exact pins. The default
-`scripts/smoke-registry-beta.ps1` invocation now exercises the metadata profile
-in CI. Use `-Profile baseline` only to reproduce the older published toolchain.
+The registry-only acceptance run passed with those exact pins.
 Existing deployments must rebuild to pick up the fix.
+
+## Reactive tables and first-posts tooling
+
+The initial releases were Core and Runtime `0.9.0`, `axonyx-lsp 0.8.5`,
+`create-axonyx 0.8.10`, and `cargo-axonyx 0.8.14`. Core's public
+`AxEachBlock` changed for reactive expressions, so Core and Runtime move to a
+new pre-1.0 minor. The tooling bundles that Runtime and also ships route-local
+loader navigation, a SQLite first-posts scaffold, and better Melt and Doctor
+output. The scaffold's UI 0.0.86 remains unchanged.
+
+Promote the Runtime and framework candidates through `dev` to `main` and
+verify both main CI runs. Publish Core first, wait for registry propagation,
+then Runtime. Verify that the dependent tooling packages resolve the new
+registry dependencies before publishing them. Do not publish macros or UI.
+
+The initial registry run found that CLI `0.8.14` served WASM as
+`application/octet-stream` in compiled production. CLI `0.8.15` fixes that.
+The initial passing combination was scaffold `0.8.10`, CLI `0.8.15`,
+and Runtime `0.9.0`. The default registry smoke's `reactive-table`
+profile checks page metadata, table HTML, and the WASM
+media type and bytes in both dev and compiled production. Use the three
+release overrides together to check another published combination before
+changing the defaults. Use `-Profile baseline` to reproduce the older toolchain.
+
+## SQLite local environment patch
+
+The published patch sequence was `axonyx-runtime 0.9.1` first, then
+`cargo-axonyx 0.8.16` after Runtime was available on crates.io.
+Core stays at `0.9.0`. The workspace
+scaffolder default follows the new Runtime, but the published
+`create-axonyx 0.8.10` is not republished. Run both repositories' main CI
+before publishing their respective packages.
+
+For registry acceptance, install `create-axonyx 0.8.10` and
+`cargo-axonyx 0.8.16` with `--locked` in a separate tool directory and
+create a new project outside the checkout:
+
+```bash
+create-axonyx sqlite-smoke --yes --template minimal --runtime-version 0.9.1
+cd sqlite-smoke
+cargo update -p axonyx-runtime --precise 0.9.1
+```
+
+Verify the lockfile resolves the runtime from crates.io, not Git or a local
+path. Leave the generated `.env` on `memory` and configure direct SQLite
+only in `.env.local` using `AX_SECRET_DB_DIALECT=sqlite` and
+`AX_SECRET_DB_URL=sqlite://posts.db`. Run `cargo ax db migrate`,
+`cargo ax db pull`, `cargo ax check`, and `cargo ax run dev`. Open the
+home page before using the form, verify the empty-title error, and save a
+draft. Verify the draft on both `/posts` and `GET /api/posts` before and
+after restarting dev. This passed with the published packages and the
+registry smoke and quickstart now use these pins.
 
 Before publishing, `main` should be green in GitHub Actions.
 
