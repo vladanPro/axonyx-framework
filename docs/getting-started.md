@@ -120,13 +120,15 @@ page Blog() {
 ```
 
 Put the query and its shared record contract next to the page in
-`app/posts/loader.ax`:
+`app/posts/loader.ax`. This is the record returned by the SQLite
+`minimal` starter:
 
 ```ax
 export type Post {
+  id: String
   title: String
   excerpt: String
-  summary?: String
+  status: String
 }
 
 query loadPosts() -> Post[] {
