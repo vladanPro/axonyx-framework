@@ -24,8 +24,8 @@ if ($ScaffoldRelease -or $CliRelease -or $RuntimeRelease) {
   $runtimeVersion = $RuntimeRelease
 } else {
   $scaffoldVersion = if ($verifyMetadata) { "0.8.10" } else { "0.8.6" }
-  $cliVersion = if ($verifyMetadata) { "0.8.15" } else { "0.8.8" }
-  $runtimeVersion = if ($verifyMetadata) { "0.9.0" } else { "0.8.3" }
+  $cliVersion = if ($verifyMetadata) { "0.8.16" } else { "0.8.8" }
+  $runtimeVersion = if ($verifyMetadata) { "0.9.1" } else { "0.8.3" }
 }
 $ownsWorkDir = [string]::IsNullOrWhiteSpace($WorkDir)
 if ($ownsWorkDir) {
@@ -110,7 +110,7 @@ try {
     Push-Location $appRoot
     try {
       Invoke-CargoStep "scaffold $template" {
-        create-axonyx $name --yes --template $template
+        create-axonyx $name --yes --template $template --runtime-version $runtimeVersion
       }
     } finally { Pop-Location }
 
