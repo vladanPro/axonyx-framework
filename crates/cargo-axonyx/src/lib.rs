@@ -20687,7 +20687,7 @@ fn action_patch_response(
     let body = serde_json::to_vec(&serde_json::json!({
         "ok": true,
         "redirect": redirect_to,
-        "redirectFallback": result.redirect_to.is_none(),
+        "redirectFallback": true,
         "value": ax_value_to_json(&result.value),
         "patches": patches.iter().map(state_patch_to_json).collect::<Vec<_>>(),
         "invalidations": result.invalidations.iter().map(action_invalidation_to_json).collect::<Vec<_>>(),

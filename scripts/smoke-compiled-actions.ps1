@@ -123,6 +123,11 @@ action RefreshListing() {
   revalidate "listing"
   return ok()
 }
+
+action RedirectAfterRefresh() {
+  revalidate "/refresh-proof"
+  return redirect("/refresh-proof?id=explicit")
+}
 '@)
   New-Item -ItemType Directory -Path (Join-Path $appRoot "app/absent/[id]") -Force | Out-Null
   [System.IO.File]::WriteAllText((Join-Path $appRoot "app/absent/not-found.asx"), @'
@@ -857,6 +862,10 @@ CREATE TABLE credentials (user_id TEXT NOT NULL REFERENCES users(id), email TEXT
   }
   $listingRefresh = (Invoke-AxRequest -Url "${refreshProofAction}RefreshListing" -Headers $refreshProofHeaders).Body | ConvertFrom-Json
   if (($listingRefresh.refreshes.name -join ",") -ne "listing") { throw "Query key revalidation did not stay scoped to listing" }
+  $explicitRedirect = (Invoke-AxRequest -Url "${refreshProofAction}RedirectAfterRefresh" -Headers $refreshProofHeaders).Body | ConvertFrom-Json
+  if ($explicitRedirect.redirect -ne "/refresh-proof?id=explicit" -or $explicitRedirect.redirectFallback -ne $false) {
+    throw "Explicit redirect was mistaken for the route revalidation fallback"
+  }
   $selectedPath = [uri]::EscapeDataString("/refresh-proof?id=ignored&id=selected%2Frecord")
   $selectedRefresh = (Invoke-AxRequest -Url "$baseUrl/__axonyx/data?path=$selectedPath&name=selected" -Method GET).Body | ConvertFrom-Json
   if ($selectedRefresh.value -ne "selected/record" -or $selectedRefresh.html -notmatch "selected/record") {
