@@ -14164,6 +14164,7 @@ impl AxFileStorage for ApplicationFileStorage {
             format!("        ({route:?}, {alias:?}) => {canonical:?},\n")
         })
         .collect::<String>();
+    let refresh_route_matcher = include_str!("action_refresh_route.rs");
     let refresh_binding_steps = data_bindings
         .iter()
         .map(|binding| {
@@ -14174,7 +14175,7 @@ impl AxFileStorage for ApplicationFileStorage {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "    if route_pattern_matches({pattern:?}, route) && invalidations.iter().any(|item| invalidation_matches(item, &[{query_key}])) {{ refreshes.push(json!({{ \"name\": {name:?}, \"source\": {source:?}, \"queryKey\": [{query_key}] }})); }}\n",
+                "    if route_pattern_matches({pattern:?}, route) && invalidations.iter().any(|item| invalidation_matches(item, route, &[{query_key}])) {{ refreshes.push(json!({{ \"name\": {name:?}, \"source\": {source:?}, \"queryKey\": [{query_key}] }})); }}\n",
                 pattern = binding.route_pattern,
                 name = binding.name,
                 source = binding.source,
@@ -14517,6 +14518,7 @@ fn handle_compiled_action(
             if payload.get("redirect").is_none_or(Value::is_null) {{
                 if let Value::Object(fields) = &mut payload {{
                     fields.insert("redirect".to_string(), Value::String(route.clone()));
+                    fields.insert("redirectFallback".to_string(), Value::Bool(true));
                 }}
             }}
             normalize_action_payload(&route, &mut payload);
@@ -14809,7 +14811,12 @@ fn compiled_refreshes(route: &str, invalidations: &[Value]) -> Vec<Value> {{
 {refresh_binding_steps}    refreshes
 }}
 
-fn invalidation_matches(invalidation: &Value, binding: &[&str]) -> bool {{
+{refresh_route_matcher}
+
+fn invalidation_matches(invalidation: &Value, route: &str, binding: &[&str]) -> bool {{
+    if let Some(target) = invalidation.get("target").and_then(Value::as_str).filter(|target| target.starts_with('/')) {{
+        return route_revalidation_matches(target, route);
+    }}
     let Some(parts) = invalidation.get("queryKey").and_then(Value::as_array) else {{ return false; }};
     !parts.is_empty()
         && parts.len() <= binding.len()
@@ -20680,6 +20687,7 @@ fn action_patch_response(
     let body = serde_json::to_vec(&serde_json::json!({
         "ok": true,
         "redirect": redirect_to,
+        "redirectFallback": result.redirect_to.is_none(),
         "value": ax_value_to_json(&result.value),
         "patches": patches.iter().map(state_patch_to_json).collect::<Vec<_>>(),
         "invalidations": result.invalidations.iter().map(action_invalidation_to_json).collect::<Vec<_>>(),
@@ -20933,7 +20941,11 @@ fn collect_route_data_refreshes(
     let mut refreshes = Vec::new();
     for binding in data_bindings_from_document(&document) {
         if invalidations.iter().any(|invalidation| {
-            query_key_invalidates_binding(&invalidation.query_key, &binding.query_key)
+            if invalidation.target.starts_with('/') {
+                route_revalidation_matches(&invalidation.target, &route.request_path)
+            } else {
+                query_key_invalidates_binding(&invalidation.query_key, &binding.query_key)
+            }
         }) {
             refreshes.push(binding);
         }
@@ -20961,6 +20973,8 @@ fn data_bindings_from_document(document: &AxDocument) -> Vec<DataBindingReport> 
         .filter_map(data_binding_report_from_statement)
         .collect()
 }
+
+include!("action_refresh_route.rs");
 
 fn query_key_invalidates_binding(invalidation: &[String], binding: &[String]) -> bool {
     !invalidation.is_empty()
@@ -23181,6 +23195,39 @@ page SectionCard
             .ends_with(Path::new("app").join("docs").join("page.ax")));
 
         fs::remove_dir_all(root).expect("temp dir should clean up");
+    }
+
+    #[test]
+    fn preview_route_invalidation_refreshes_every_binding_on_that_route() {
+        let root = make_temp_dir("preview-route-refresh");
+        let page_dir = root.join("app/refresh-proof");
+        fs::create_dir_all(&page_dir).unwrap();
+        fs::write(
+            page_dir.join("page.asx"),
+            r#"page RefreshProof() {
+  data listing = loadListing()
+  data selected = loadSelected(query.id ?? "")
+  return ASX { <p>{selected}</p> }
+}"#,
+        )
+        .unwrap();
+        let route = resolve_route(&root, "/refresh-proof?id=42")
+            .unwrap()
+            .unwrap();
+        let names_for = |target| {
+            collect_route_data_refreshes(
+                &route,
+                &[axonyx_runtime::AxPreviewInvalidation::new(target)],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|binding| binding.name)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(names_for("/refresh-proof"), ["listing", "selected"]);
+        assert_eq!(names_for("listing"), ["listing"]);
+        assert!(names_for("/listing").is_empty());
+        assert!(names_for("//refresh-proof").is_empty());
     }
 
     #[test]
