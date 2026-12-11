@@ -95,6 +95,40 @@ try {
   }
 
   $actionsPath = Join-Path $appRoot "app/posts/actions.ax"
+  $refreshRoot = Join-Path $appRoot "app/refresh-proof"
+  New-Item -ItemType Directory -Path $refreshRoot -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $refreshRoot "page.asx"), @'
+page RefreshProof() {
+  data listing: String = loadListing()
+  data selected: String = loadSelected(query.id ?? "")
+  return ASX { <section><p>{listing}</p><p>{selected}</p></section> }
+}
+'@)
+  [IO.File]::WriteAllText((Join-Path $refreshRoot "loader.ax"), @'
+query loadListing() -> String {
+  return "Listing"
+}
+
+query loadSelected(id: String) -> String {
+  return input.id
+}
+'@)
+  [IO.File]::WriteAllText((Join-Path $refreshRoot "actions.ax"), @'
+action RefreshRoute() {
+  revalidate "/refresh-proof"
+  return ok()
+}
+
+action RefreshListing() {
+  revalidate "listing"
+  return ok()
+}
+
+action RedirectAfterRefresh() {
+  revalidate "/refresh-proof"
+  return redirect("/refresh-proof?id=explicit")
+}
+'@)
   New-Item -ItemType Directory -Path (Join-Path $appRoot "app/absent/[id]") -Force | Out-Null
   [System.IO.File]::WriteAllText((Join-Path $appRoot "app/absent/not-found.asx"), @'
 page AbsentMissing() {
@@ -818,6 +852,25 @@ CREATE TABLE credentials (user_id TEXT NOT NULL REFERENCES users(id), email TEXT
   if ($payload.patches[0].signal -ne "page:posts:draftStatus:1" -or $payload.patches[0].value -ne "gold") { throw "Compiled state patch is invalid: $($success.Body)" }
   if ($payload.invalidations[0].target -ne "/posts" -or $payload.invalidations[0].queryKey[0] -ne "posts") { throw "Compiled invalidation is invalid" }
   if ($payload.refreshes[0].name -ne "posts" -or $payload.refreshes[0].source -ne "loadPosts()") { throw "Compiled data refresh metadata is invalid: $($success.Body)" }
+  $refreshProofRoute = [uri]::EscapeDataString("/refresh-proof")
+  $refreshProofAction = "$baseUrl/__axonyx/action?path=$refreshProofRoute&name="
+  $refreshProofHeaders = @{ Accept = "application/ax-patch+json" }
+  $routeRefresh = (Invoke-AxRequest -Url "${refreshProofAction}RefreshRoute" -Headers $refreshProofHeaders).Body | ConvertFrom-Json
+  if ($routeRefresh.redirect -ne "/refresh-proof" -or $routeRefresh.redirectFallback -ne $true -or
+      (($routeRefresh.refreshes.name | Sort-Object) -join ",") -ne "listing,selected") {
+    throw "Route revalidation did not refresh both bindings with a fallback redirect"
+  }
+  $listingRefresh = (Invoke-AxRequest -Url "${refreshProofAction}RefreshListing" -Headers $refreshProofHeaders).Body | ConvertFrom-Json
+  if (($listingRefresh.refreshes.name -join ",") -ne "listing") { throw "Query key revalidation did not stay scoped to listing" }
+  $explicitRedirect = (Invoke-AxRequest -Url "${refreshProofAction}RedirectAfterRefresh" -Headers $refreshProofHeaders).Body | ConvertFrom-Json
+  if ($explicitRedirect.redirect -ne "/refresh-proof?id=explicit" -or $explicitRedirect.redirectFallback -ne $false) {
+    throw "Explicit redirect was mistaken for the route revalidation fallback"
+  }
+  $selectedPath = [uri]::EscapeDataString("/refresh-proof?id=ignored&id=selected%2Frecord")
+  $selectedRefresh = (Invoke-AxRequest -Url "$baseUrl/__axonyx/data?path=$selectedPath&name=selected" -Method GET).Body | ConvertFrom-Json
+  if ($selectedRefresh.value -ne "selected/record" -or $selectedRefresh.html -notmatch "selected/record") {
+    throw "Compiled refresh did not use the last decoded query parameter"
+  }
 
   $uploadUrl = "$baseUrl/__axonyx/action?path=%2Fposts&name=UploadImage"
   $clientHandler = New-Object System.Net.Http.HttpClientHandler
