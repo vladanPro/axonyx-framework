@@ -228,6 +228,17 @@ cargo install cargo-axonyx
 
 ## Post-Publish Verification
 
+### Action Refresh Patch
+
+After Core 0.9.1, Runtime 0.9.2, and CLI 0.8.17 are available on crates.io:
+
+- Run `pwsh -File scripts/smoke-registry-beta.ps1 -ScaffoldRelease 0.8.10 -CliRelease 0.8.17 -RuntimeRelease 0.9.2`.
+- On the temporary Render pilot only, install CLI 0.8.17 with `--locked` from crates.io. Pin the pilot to Runtime 0.9.2, regenerate its lockfile before deploy, and verify that Core 0.9.1 and Runtime 0.9.2 resolve from the registry without Git or local patches.
+- With an isolated PostgreSQL database, publish a test draft from an open `/posts?id=...` page. Verify that both the list and selected detail update in the same document, both data requests retain the query string, and anonymous users cannot see a second draft. Restart the web instance and check that both records persisted and the draft remains private.
+- Keep the last verified baseline and public docs unchanged until the registry smoke and the Render pilot both pass.
+
+### General Registry Smoke
+
 Create one app in registry mode:
 
 ```bash
