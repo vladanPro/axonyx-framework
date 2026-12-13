@@ -946,8 +946,8 @@ pub fn register(registry: &mut AxNativeRegistry) -> Result<(), AxNativeError> {
   $xmlResponse = Invoke-AxRequest -Url "$baseUrl/sitemap.xml?probe=1" -Method GET
   if ($xmlResponse.Headers['Content-Type'] -ne 'application/xml; charset=utf-8' -or
       $xmlResponse.Headers['Content-Disposition'] -ne 'inline' -or
-      $xmlResponse.Headers['Cache-Control'] -ne 'private, no-store' -or
-      $xmlResponse.Body -ne '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>') { throw 'Root backend XML did not survive compiled dispatch/finalization' }
+      (($xmlResponse.Headers['Cache-Control'] -split '\s*,\s*' | Sort-Object) -join ',') -ne 'no-store,private' -or
+      $xmlResponse.Body -ne '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>') { throw ("Root backend XML did not survive compiled dispatch/finalization: MIME={0}; disposition={1}; cache={2}; body={3}" -f $xmlResponse.Headers['Content-Type'],$xmlResponse.Headers['Content-Disposition'],$xmlResponse.Headers['Cache-Control'],$xmlResponse.Body) }
   $feed = Invoke-AxRequest -Url "$baseUrl/feeds/story?probe=1" -Method GET
   if (($feed.Body | ConvertFrom-Json).slug -ne 'story') { throw 'Dynamic root backend route did not match' }
   Invoke-AxRequest -Url "$baseUrl/hooks/root-probe" -Body 'value=denied' -Headers @{Origin=$baseUrl} -ExpectedStatus 403 | Out-Null
