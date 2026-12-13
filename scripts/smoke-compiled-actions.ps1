@@ -552,6 +552,20 @@ action ReadSubject() {
   return json(subject)
 }
 
+route GET "/sitemap.xml" -> Binary {
+  return Native.publicResponse("probe.xml", null)
+}
+
+route GET "/feeds/:slug" {
+  return json({ slug: params.slug })
+}
+
+route POST "/hooks/root-probe" {
+  input:
+    value: String
+  return json({ value: input.value })
+}
+
 route POST "/api/addition-probe" {
   input:
     count: Int
@@ -708,6 +722,15 @@ CREATE TABLE credentials (user_id TEXT NOT NULL REFERENCES users(id), email TEXT
     $configPath = Join-Path $appRoot "Axonyx.toml"
     $configSource = [System.IO.File]::ReadAllText($configPath).Replace('[server]', "[server]`npublic_origin = `"http://127.0.0.1:$Port`"")
     [System.IO.File]::WriteAllText($configPath, $configSource)
+    [IO.File]::WriteAllText((Join-Path $appRoot 'src/native.rs'), @'
+use axonyx_runtime::native::{AxNativeError, AxNativeRegistry};
+use axonyx_runtime::native_response::AxNativeBinaryResponse;
+pub fn register(registry: &mut AxNativeRegistry) -> Result<(), AxNativeError> {
+    registry.register_public_response("probe.xml",1024,|_:()| {
+        AxNativeBinaryResponse::xml(br#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>"#.to_vec())
+    })
+}
+'@)
     cargo run --manifest-path (Join-Path $frameworkRoot "Cargo.toml") -p cargo-axonyx --bin cargo-axonyx -- check
     if ($LASTEXITCODE -ne 0) { throw "cargo ax check failed" }
     cargo run --manifest-path (Join-Path $frameworkRoot "Cargo.toml") -p cargo-axonyx --bin cargo-axonyx -- build --clean --compiled
@@ -920,6 +943,18 @@ CREATE TABLE credentials (user_id TEXT NOT NULL REFERENCES users(id), email TEXT
   $anonymousToken = ($anonymousProof.Body | ConvertFrom-Json).token
   $anonymousCookie = ([string] $anonymousProof.Headers["Set-Cookie"]).Split(';')[0]
   $anonymousHeaders = @{ Origin = $baseUrl; Cookie = $anonymousCookie; "X-Axonyx-CSRF" = $anonymousToken }
+  $xmlResponse = Invoke-AxRequest -Url "$baseUrl/sitemap.xml?probe=1" -Method GET
+  if ($xmlResponse.Headers['Content-Type'] -ne 'application/xml; charset=utf-8' -or
+      $xmlResponse.Headers['Content-Disposition'] -ne 'inline' -or
+      (($xmlResponse.Headers['Cache-Control'] -split '\s*,\s*' | Sort-Object) -join ',') -ne 'no-store,private' -or
+      $xmlResponse.Body -ne '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>') { throw ("Root backend XML did not survive compiled dispatch/finalization: MIME={0}; disposition={1}; cache={2}; body={3}" -f $xmlResponse.Headers['Content-Type'],$xmlResponse.Headers['Content-Disposition'],$xmlResponse.Headers['Cache-Control'],$xmlResponse.Body) }
+  $feed = Invoke-AxRequest -Url "$baseUrl/feeds/story?probe=1" -Method GET
+  if (($feed.Body | ConvertFrom-Json).slug -ne 'story') { throw 'Dynamic root backend route did not match' }
+  Invoke-AxRequest -Url "$baseUrl/hooks/root-probe" -Body 'value=denied' -Headers @{Origin=$baseUrl} -ExpectedStatus 403 | Out-Null
+  Invoke-AxRequest -Url "$baseUrl/hooks/root-probe" -Body 'value=denied' -Headers @{Origin='https://attacker.example'} -ExpectedStatus 403 | Out-Null
+  $rootPost = Invoke-AxRequest -Url "$baseUrl/hooks/root-probe" -Body 'value=allowed' -Headers $anonymousHeaders
+  if (($rootPost.Body | ConvertFrom-Json).value -ne 'allowed') { throw 'Root backend mutation failed with a valid CSRF proof' }
+  Write-Host 'Root backend routes passed: XML bytes/MIME, dynamic parameters, query strings and unchanged mutation CSRF/origin guards.'
   Invoke-AxRequest -Url $loginUrl -Body "email=foundry%40example.com&password=compiled-smoke-password" -Headers @{ Origin = "https://127.0.0.1:$Port" } -ExpectedStatus 403 | Out-Null
   Invoke-AxRequest -Url $loginUrl -Body "email=foundry%40example.com&password=compiled-smoke-password" -Headers @{ Origin = "https://attacker.example"; "X-Forwarded-Host" = "attacker.example" } -ExpectedStatus 403 | Out-Null
   $crossSite = Invoke-AxRequest -Url $loginUrl -Body "email=foundry%40example.com&password=compiled-smoke-password" -Headers @{ Origin = "https://attacker.example" } -ExpectedStatus 403

@@ -99,7 +99,7 @@ const DOCS_GETTING_STARTED_AX: &str =
 const DOCS_REFERENCE_AX: &str = include_str!("../templates/docs/app/docs/reference/page.asx.tpl");
 const DOCS_EXAMPLES_AX: &str = include_str!("../templates/docs/app/docs/examples/page.asx.tpl");
 const AXONYX_CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
-const AXONYX_RUNTIME_VERSION: &str = "0.9.2";
+const AXONYX_RUNTIME_VERSION: &str = "0.9.4";
 const AXONYX_UI_VERSION: &str = "0.0.86";
 const AXONYX_UI_USE_DIRECTIVE: &str = "use \"@axonyx/ui\"";
 const AXONYX_UI_STYLESHEET_HREF: &str = "/_ax/pkg/axonyx-ui/index.css";
@@ -13389,6 +13389,11 @@ fn build_compiled_production_binary(
     let validate_api_responses = configured_api_response_validation(root)
         .map_err(anyhow::Error::msg)?
         .enabled(false);
+    let api_route_patterns = collect_api_report(root)?
+        .routes
+        .into_iter()
+        .map(|route| route.route)
+        .collect::<Vec<_>>();
     let source = compiled_production_source(
         &dist_literal,
         &signal_aliases,
@@ -13407,6 +13412,7 @@ fn build_compiled_production_binary(
             storage_configs: &storage_configs,
             action_routes: &action_routes,
             action_body_limits: &action_body_limits,
+            api_route_patterns: &api_route_patterns,
             catalogs: catalogs.as_ref(),
         },
     );
@@ -14037,6 +14043,7 @@ struct CompiledProductionOptions<'a> {
     storage_configs: &'a [AxStorageCapabilityConfig],
     action_routes: &'a [(String, Vec<String>)],
     action_body_limits: &'a [(String, String, usize)],
+    api_route_patterns: &'a [String],
     catalogs: Option<&'a i18n::CatalogInputs>,
 }
 
@@ -14060,8 +14067,14 @@ fn compiled_production_source(
         storage_configs,
         action_routes,
         action_body_limits,
+        api_route_patterns,
         catalogs,
     } = options;
+    let api_route_patterns = api_route_patterns
+        .iter()
+        .map(|pattern| format!("{pattern:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let (translation_helpers, document_renderer, fragment_renderer) = match catalogs {
         Some(catalogs) => (
             catalogs.compiled_helpers(),
@@ -14284,6 +14297,7 @@ struct CompiledBinding {{
 const DATABASE_REQUIRED: bool = {database_required};
 const SESSIONS_REQUIRED: bool = {sessions_required};
 const VALIDATE_API_RESPONSES: bool = {validate_api_responses};
+const BACKEND_ROUTE_PATTERNS: &[&str] = &[{api_route_patterns}];
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {{
     let host = std::env::var("AXONYX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -14339,7 +14353,9 @@ fn handle_request_inner(
         return secure(response.unwrap_or_else(|_| AxHttpResponse::text(500, "CSRF runtime unavailable").with_no_store()));
     }}
 
-    if SESSIONS_REQUIRED && (request.target.split('?').next() == Some("/__axonyx/action") || request.target.starts_with("/api/")) {{
+    let backend_route = request.target.split('?').next().is_some_and(|path| path.starts_with("/api/"))
+        || BACKEND_ROUTE_PATTERNS.iter().any(|pattern| route_pattern_matches(pattern, &request.target));
+    if SESSIONS_REQUIRED && (request.target.split('?').next() == Some("/__axonyx/action") || backend_route) {{
         if cross_site_action_request(&request) {{ return secure(AxHttpResponse::text(403, "Forbidden").with_no_store()); }}
         match axonyx_runtime::csrf_http::reject_mutation(runtime, &request) {{
             Ok(Some(response)) => return secure(response),
@@ -14356,7 +14372,7 @@ fn handle_request_inner(
         return secure(handle_compiled_data(runtime, &request));
     }}
 
-    if request.target.split('?').next().is_some_and(|path| path.starts_with("/api/")) {{
+    if backend_route {{
         if !matches!(request.method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS") && cross_site_action_request(&request) {{
             return secure(AxHttpResponse::text(403, "Forbidden: cross-site Axonyx mutation request").with_no_store());
         }}
@@ -28482,6 +28498,7 @@ action ValidPost
                 storage_configs: &[],
                 action_routes: &[],
                 action_body_limits: &[],
+                api_route_patterns: &[],
                 catalogs: None,
             },
         );
@@ -28684,6 +28701,7 @@ action ValidPost
                 storage_configs: &[],
                 action_routes: &[],
                 action_body_limits: &[],
+                api_route_patterns: &[],
                 catalogs: None,
             },
         );
@@ -28741,11 +28759,17 @@ action ValidPost
                 storage_configs: &[],
                 action_routes: &[],
                 action_body_limits: &[],
+                api_route_patterns: &["/sitemap.xml".into(), "/hooks/:id".into()],
                 catalogs: None,
             },
         );
 
         assert!(source.contains("backend::dispatch_api_route"));
+        assert!(source.contains(
+            "const BACKEND_ROUTE_PATTERNS: &[&str] = &[\"/sitemap.xml\", \"/hooks/:id\"]"
+        ));
+        assert!(source.contains("|| backend_route)"));
+        assert!(source.contains("if backend_route {"));
         assert!(source.contains("backend::dispatch_action"));
         assert!(source.contains(include_str!("action_selector.rs")));
         assert!(source.contains("action_selector::parse(&request.target)"));
@@ -28815,6 +28839,7 @@ action ValidPost
                 storage_configs: &[],
                 action_routes: &[],
                 action_body_limits: &[],
+                api_route_patterns: &[],
                 catalogs: None,
             },
         );
@@ -28849,6 +28874,7 @@ action ValidPost
                 }],
                 action_routes: &[],
                 action_body_limits: &[],
+                api_route_patterns: &[],
                 catalogs: None,
             },
         );
