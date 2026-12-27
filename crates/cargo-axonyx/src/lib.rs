@@ -20452,8 +20452,15 @@ fn handle_action_request(
     };
     let result = match result {
         Ok(result) => result,
+        Err(axonyx_runtime::PreviewError::AccessDenied { status: 403 }) => {
+            return action_error_response(
+                &route,
+                &axonyx_runtime::AxPreviewActionError::forbidden(),
+            );
+        }
         Err(axonyx_runtime::PreviewError::InvalidInput { field }) => AxPreviewActionResult {
             redirect_to: None,
+            redirect_fallback: true,
             value: axonyx_core::ax_lowering_prelude::AxValue::Null,
             patches: Vec::new(),
             invalidations: Vec::new(),
@@ -20761,7 +20768,7 @@ fn action_patch_response(
     let body = serde_json::to_vec(&serde_json::json!({
         "ok": true,
         "redirect": redirect_to,
-        "redirectFallback": true,
+        "redirectFallback": result.redirect_fallback,
         "value": ax_value_to_json(&result.value),
         "patches": patches.iter().map(state_patch_to_json).collect::<Vec<_>>(),
         "invalidations": result.invalidations.iter().map(action_invalidation_to_json).collect::<Vec<_>>(),
@@ -31782,10 +31789,22 @@ action RefreshSession() {
             root.join("app/account/actions.ax"),
             r#"action Login() {
   Session.create("postgres-test-owner", {})
-  return ok
+  return redirect("/dashboard")
 }
 action Logout() {
   Session.destroy()
+  return ok
+}
+action Navigate() {
+  return redirect("/dashboard")
+}
+query requireWriter() -> String {
+  require Auth.subject else forbidden()
+  return Auth.subject
+}
+action ProtectedWrite() {
+  data subject = requireWriter()
+  db.preview_action_write_must_not_run.insert({ id: subject })
   return ok
 }
 "#,
@@ -31814,19 +31833,22 @@ action Logout() {
             .build()
             .unwrap();
         tokio.block_on(async {
-            let send = |method, path, cookie, token| {
+            let send_with_accept = |method, path, cookie, token, accept| {
                 let request = axum::http::Request::builder()
                     .method(method)
                     .uri(path)
                     .header("host", "127.0.0.1")
                     .header("origin", "http://127.0.0.1")
-                    .header("accept", "text/html")
+                    .header("accept", accept)
                     .header("content-type", "application/x-www-form-urlencoded")
                     .header("cookie", cookie)
                     .header("x-axonyx-csrf", token)
                     .body(axum::body::Body::empty())
                     .unwrap();
                 axum_tokio_handler(axum::extract::State(state.clone()), request)
+            };
+            let send = |method, path, cookie, token| {
+                send_with_accept(method, path, cookie, token, "text/html")
             };
             let proof = |response: axum::response::Response| async {
                 assert_eq!(response.status(), 200);
@@ -31846,6 +31868,27 @@ action Logout() {
                 (cookie, payload["token"].as_str().unwrap().to_owned())
             };
             let (anonymous, token) = proof(send("GET", "/__axonyx/csrf", "", "").await).await;
+            for accept in ["text/html", "application/ax-patch+json"] {
+                let denied = send_with_accept(
+                    "POST",
+                    "/__axonyx/action?path=%2Faccount&name=ProtectedWrite",
+                    anonymous.as_deref().unwrap(),
+                    &token,
+                    accept,
+                )
+                .await;
+                assert_eq!(denied.status(), 403);
+                assert_eq!(denied.headers()["cache-control"], "no-store");
+                assert!(!denied.headers().contains_key("set-cookie"));
+                let body = axum::body::to_bytes(denied.into_body(), 8192)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    body["error"]["value"],
+                    serde_json::json!({"error": "forbidden"})
+                );
+            }
             let login = send(
                 "POST",
                 "/__axonyx/action?path=%2Faccount&name=Login",
@@ -31854,6 +31897,7 @@ action Logout() {
             )
             .await;
             assert_eq!(login.status(), 303);
+            assert_eq!(login.headers()["location"], "/dashboard");
             let cookie = login.headers()["set-cookie"]
                 .to_str()
                 .unwrap()
@@ -31868,6 +31912,21 @@ action Logout() {
             assert_eq!(&bytes[..], br#""postgres-test-owner""#);
 
             let (_, token) = proof(send("GET", "/__axonyx/csrf", cookie, "").await).await;
+            let navigate = send_with_accept(
+                "POST",
+                "/__axonyx/action?path=%2Faccount&name=Navigate",
+                cookie,
+                &token,
+                "application/ax-patch+json",
+            )
+            .await;
+            assert_eq!(navigate.status(), 200);
+            let bytes = axum::body::to_bytes(navigate.into_body(), 8192)
+                .await
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["redirect"], "/dashboard");
+            assert_eq!(payload["redirectFallback"], false);
             let logout = send(
                 "POST",
                 "/__axonyx/action?path=%2Faccount&name=Logout",
@@ -33197,6 +33256,7 @@ action SetTheme(theme: string) {
             .expect("route should exist");
         let result = AxPreviewActionResult {
             redirect_to: None,
+            redirect_fallback: true,
             value: AxValue::Null,
             patches: vec![AxPreviewStatePatch::set(
                 "page:settings:theme:1",
@@ -33466,6 +33526,7 @@ page state count: Number = 0
             .expect("route should exist");
         let result = AxPreviewActionResult {
             redirect_to: None,
+            redirect_fallback: true,
             value: AxValue::Null,
             patches: vec![AxPreviewStatePatch::set(
                 "root:count:1",
