@@ -144,6 +144,9 @@ jobs:
       - name: Verify Postgres check and schema pull
         run: cargo test -p cargo-axonyx tests::postgres_db_check_and_pull_run_when_test_url_is_configured -- --exact
 
+      - name: Verify Postgres sessions through the Tokio handler
+        run: cargo test -p cargo-axonyx tests::axum_tokio_postgres_session_round_trip -- --exact
+
   package:
     name: Package Rehearsal
     runs-on: ubuntu-latest
