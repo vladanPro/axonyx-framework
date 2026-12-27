@@ -19128,7 +19128,7 @@ async fn axum_tokio_handler(
     axum::extract::State(state): axum::extract::State<AxumServerState>,
     request: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
-    let Some(_request_guard) = state.tracker.try_track() else {
+    let Some(request_guard) = state.tracker.try_track() else {
         return axonyx_response_to_axum(
             AxHttpResponse::text(
                 503,
@@ -19159,18 +19159,32 @@ async fn axum_tokio_handler(
             let suppress_body = suppress_response_body_for_method(&request.method);
             let request = normalize_request_for_routing(request);
             let started = Instant::now();
-            let response = match handle_http_request(&state.dev, state.mode, request.clone()) {
-                Ok(response) => response,
-                Err(error) => internal_server_error_response(state.mode, "request", &error),
-            };
-            let response =
-                match apply_server_response_policy(&state.dev, &request, response, suppress_body) {
+            let mode = state.mode;
+            // The synchronous backend (including Postgres sessions) must not run on a Tokio worker.
+            let response = tokio::task::spawn_blocking(move || {
+                let _request_guard = request_guard;
+                let response = match handle_http_request(&state.dev, mode, request.clone()) {
                     Ok(response) => response,
-                    Err(error) => internal_server_error_response(state.mode, "policy", &error),
+                    Err(error) => internal_server_error_response(mode, "request", &error),
                 };
-            let duration = started.elapsed();
-            let response = with_server_timing(response, duration);
-            log_request_if_enabled(&state.dev, &request, &response, duration);
+                let response = match apply_server_response_policy(
+                    &state.dev,
+                    &request,
+                    response,
+                    suppress_body,
+                ) {
+                    Ok(response) => response,
+                    Err(error) => internal_server_error_response(mode, "policy", &error),
+                };
+                let duration = started.elapsed();
+                let response = with_server_timing(response, duration);
+                log_request_if_enabled(&state.dev, &request, &response, duration);
+                response
+            })
+            .await
+            .unwrap_or_else(|error| {
+                internal_server_error_response(mode, "request task", &error.into())
+            });
             let mut response = axonyx_response_to_axum(response);
             if suppress_body {
                 *response.body_mut() = axum::body::Body::empty();
@@ -31740,6 +31754,130 @@ action RefreshSession() {
             .block_on(serve_axum_tokio_until(config, state, async {}))
             .expect("axum tokio server should shut down cleanly");
 
+        fs::remove_dir_all(root).expect("temp dir should clean up");
+    }
+
+    #[test]
+    fn axum_tokio_postgres_session_round_trip() {
+        let Ok(url) = std::env::var("AXONYX_TEST_POSTGRES_URL") else {
+            return;
+        };
+        assert!(
+            std::env::vars_os().all(|(name, _)| {
+                let name = name.to_string_lossy().to_ascii_uppercase();
+                !["AX_SECRET_DB_", "AX_SECRET_DATABASE_", "AX_SECRET_SESSION_"]
+                    .iter()
+                    .any(|&prefix| name.starts_with(prefix))
+            }),
+            "clear database and session overrides before running the Postgres integration test"
+        );
+        let root = make_temp_dir("axum-postgres-session");
+        fs::create_dir_all(root.join("app/account")).unwrap();
+        fs::write(
+            root.join("app/account/page.asx"),
+            "page Account() { return ASX { <h1>Account</h1> } }",
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/account/actions.ax"),
+            r#"action Login() {
+  Session.create("postgres-test-owner", {})
+  return ok
+}
+action Logout() {
+  Session.destroy()
+  return ok
+}
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("routes/api")).unwrap();
+        fs::write(
+            root.join("routes/api/account.ax"),
+            r#"route GET "/api/account"
+  require Auth.subject else forbidden()
+  return json(Auth.subject)
+"#,
+        )
+        .unwrap();
+        fs::write(root.join(".env.local"), format!(
+            "AX_SECRET_DB_DRIVER=postgres\nAX_SECRET_DB_URL={url}\nAX_SECRET_SESSION_KEY=postgres-test-session-secret-at-least-32-bytes\nAX_SECRET_SESSION_COOKIE_SECURE=false\n"
+        )).unwrap();
+
+        let state = AxumServerState {
+            dev: Arc::new(test_dev_state(&root)),
+            mode: AxServerMode::Start,
+            tracker: TokioConnectionTracker::new(Duration::from_secs(1), 1),
+        };
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio.block_on(async {
+            let send = |method, path, cookie, token| {
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "127.0.0.1")
+                    .header("origin", "http://127.0.0.1")
+                    .header("accept", "text/html")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("cookie", cookie)
+                    .header("x-axonyx-csrf", token)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                axum_tokio_handler(axum::extract::State(state.clone()), request)
+            };
+            let proof = |response: axum::response::Response| async {
+                assert_eq!(response.status(), 200);
+                let cookie = response.headers().get("set-cookie").map(|header| {
+                    header
+                        .to_str()
+                        .unwrap()
+                        .split(';')
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                });
+                let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (cookie, payload["token"].as_str().unwrap().to_owned())
+            };
+            let (anonymous, token) = proof(send("GET", "/__axonyx/csrf", "", "").await).await;
+            let login = send(
+                "POST",
+                "/__axonyx/action?path=%2Faccount&name=Login",
+                anonymous.as_deref().unwrap(),
+                &token,
+            )
+            .await;
+            assert_eq!(login.status(), 303);
+            let cookie = login.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let account = send("GET", "/api/account", cookie, "").await;
+            assert_eq!(account.status(), 200);
+            let bytes = axum::body::to_bytes(account.into_body(), 8192)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], br#""postgres-test-owner""#);
+
+            let (_, token) = proof(send("GET", "/__axonyx/csrf", cookie, "").await).await;
+            let logout = send(
+                "POST",
+                "/__axonyx/action?path=%2Faccount&name=Logout",
+                cookie,
+                &token,
+            )
+            .await;
+            assert_eq!(logout.status(), 303);
+            assert_eq!(send("GET", "/api/account", cookie, "").await.status(), 403);
+        });
         fs::remove_dir_all(root).expect("temp dir should clean up");
     }
 
