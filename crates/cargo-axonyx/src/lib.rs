@@ -528,6 +528,10 @@ struct DbPullArgs {
     #[arg(long)]
     url: Option<String>,
 
+    /// Postgres schema to pull (defaults to public).
+    #[arg(long)]
+    schema: Option<String>,
+
     /// Schema output path.
     #[arg(long, default_value = ".axonyx/db/schema.json")]
     out: PathBuf,
@@ -1638,6 +1642,8 @@ struct DbSchemaManifest {
     driver: String,
     transport: String,
     url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    postgres_schema: Option<String>,
     #[serde(default)]
     schema_hash: String,
     #[serde(default = "default_db_types_path")]
@@ -2873,7 +2879,13 @@ fn db_check_command(args: DbCheckArgs) -> Result<()> {
 
 fn db_pull_command(args: DbPullArgs) -> Result<()> {
     let root = app_root()?;
-    let report = collect_db_pull_report(&root, args.url.as_deref(), &args.out, &args.types_out)?;
+    let report = collect_db_pull_report(
+        &root,
+        args.url.as_deref(),
+        &args.out,
+        &args.types_out,
+        args.schema.as_deref(),
+    )?;
 
     match args.format {
         CheckFormat::Text => print_db_pull_text(&report),
@@ -2914,6 +2926,11 @@ fn collect_db_check_report(root: &Path, url_override: Option<&str>) -> Result<Db
     }
 
     let driver = config.driver.clone();
+    let local_schema = read_db_schema_manifest(root)?;
+    let postgres_schema = local_schema
+        .as_ref()
+        .and_then(|schema| schema.postgres_schema.as_deref())
+        .unwrap_or("public");
     let live_schema = match driver {
         ax_backend_runtime::AxDatabaseDriver::Sqlite => {
             let url = config
@@ -2922,7 +2939,9 @@ fn collect_db_check_report(root: &Path, url_override: Option<&str>) -> Result<Db
                 .context("missing AX_SECRET_DB_URL for SQLite schema check")?;
             Some(pull_sqlite_schema(&config, url)?)
         }
-        ax_backend_runtime::AxDatabaseDriver::Postgres => Some(pull_postgres_schema(&config, env)?),
+        ax_backend_runtime::AxDatabaseDriver::Postgres => {
+            Some(pull_postgres_schema(&config, env, postgres_schema)?)
+        }
         ax_backend_runtime::AxDatabaseDriver::MySql
         | ax_backend_runtime::AxDatabaseDriver::Memory => None,
     };
@@ -2936,7 +2955,6 @@ fn collect_db_check_report(root: &Path, url_override: Option<&str>) -> Result<Db
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let local_schema = read_db_schema_manifest(root)?;
     let schema_hash = live_schema
         .as_ref()
         .map(|schema| schema.schema_hash.clone());
@@ -2950,6 +2968,13 @@ fn collect_db_check_report(root: &Path, url_override: Option<&str>) -> Result<Db
         _ => false,
     };
     let message = match driver {
+        ax_backend_runtime::AxDatabaseDriver::Postgres
+            if schema_drift && postgres_schema != "public" =>
+        {
+            format!(
+                "Database schema differs from .axonyx/db/schema.json. Rerun `cargo ax db pull` with `--schema` set to `{postgres_schema}`."
+            )
+        }
         _ if schema_drift => {
             "Database schema differs from .axonyx/db/schema.json. Run `cargo ax db pull`."
                 .to_string()
@@ -2958,8 +2983,8 @@ fn collect_db_check_report(root: &Path, url_override: Option<&str>) -> Result<Db
             format!("SQLite database is reachable ({} resource(s)).", tables.len())
         }
         ax_backend_runtime::AxDatabaseDriver::Postgres => format!(
-            "Postgres database is reachable ({} public resource(s)).",
-            tables.len()
+            "Postgres database is reachable ({} resource(s) in schema `{postgres_schema}`).",
+            tables.len(),
         ),
         _ => format!(
             "{} database config is valid. Live table introspection is not implemented for this driver yet.",
@@ -3008,6 +3033,7 @@ fn collect_db_pull_report(
     url_override: Option<&str>,
     out: &Path,
     types_out: &Path,
+    postgres_schema: Option<&str>,
 ) -> Result<DbPullReport> {
     let env = db_env_for_root(root, url_override)?;
     let config = env
@@ -3036,9 +3062,16 @@ fn collect_db_pull_report(
         bail!("missing AX_SECRET_DB_URL for database schema pull");
     };
 
+    if postgres_schema.is_some() && config.driver != ax_backend_runtime::AxDatabaseDriver::Postgres
+    {
+        bail!("cargo ax db pull --schema is only supported for Postgres");
+    }
+
     let mut schema = match config.driver {
         ax_backend_runtime::AxDatabaseDriver::Sqlite => pull_sqlite_schema(&config, &url)?,
-        ax_backend_runtime::AxDatabaseDriver::Postgres => pull_postgres_schema(&config, env)?,
+        ax_backend_runtime::AxDatabaseDriver::Postgres => {
+            pull_postgres_schema(&config, env, postgres_schema.unwrap_or("public"))?
+        }
         _ => unreachable!("unsupported drivers were rejected above"),
     };
     let out_path = if out.is_absolute() {
@@ -3101,6 +3134,9 @@ fn print_db_pull_text(report: &DbPullReport) {
     if let Some(url) = &report.schema.url {
         println!("URL: {url}");
     }
+    if let Some(schema) = &report.schema.postgres_schema {
+        println!("Postgres schema: {schema}");
+    }
     println!("Schema: {}", report.path);
     println!("Types: {}", report.types_path);
     println!("{}", report.message);
@@ -3133,6 +3169,7 @@ fn pull_sqlite_schema(
         driver: config.driver.as_str().to_string(),
         transport: config.transport.as_str().to_string(),
         url: config.url.clone().map(|url| redact_db_url(&url)),
+        postgres_schema: None,
         schema_hash: String::new(),
         types_path: default_db_types_path(),
         tables,
@@ -3142,31 +3179,40 @@ fn pull_sqlite_schema(
 fn pull_postgres_schema(
     config: &ax_backend_runtime::AxDatabaseConfig,
     env: ax_backend_runtime::AxEnv,
+    schema: &str,
 ) -> Result<DbSchemaManifest> {
     let runtime = ax_backend_runtime::runtime_from_env(env)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let columns = ax_backend_runtime::AxQueryExecutor::query(
-        &runtime,
-        &ax_backend_runtime::AxRawSqlRequest {
-            sql: POSTGRES_SCHEMA_QUERY.to_string(),
-            params: Vec::new(),
-        },
-    )
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let relations = ax_backend_runtime::AxQueryExecutor::query(
-        &runtime,
-        &ax_backend_runtime::AxRawSqlRequest {
-            sql: POSTGRES_RELATIONS_QUERY.to_string(),
-            params: Vec::new(),
-        },
-    )
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let query = |sql: &str| {
+        ax_backend_runtime::AxQueryExecutor::query(
+            &runtime,
+            &ax_backend_runtime::AxRawSqlRequest {
+                sql: sql.to_string(),
+                params: vec![serde_json::Value::String(schema.to_string())],
+            },
+        )
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    };
+    if schema != "public" {
+        let result = query(
+            "select exists (
+               select 1 from pg_catalog.pg_namespace
+               where nspname::text = $1 and pg_catalog.has_schema_privilege(oid, 'USAGE')
+             ) as visible",
+        )?;
+        if result[0]["visible"].as_bool() != Some(true) {
+            bail!("Postgres schema `{schema}` does not exist or is not accessible");
+        }
+    }
+    let columns = query(POSTGRES_SCHEMA_QUERY)?;
+    let relations = query(POSTGRES_RELATIONS_QUERY)?;
 
     Ok(finalize_db_schema_manifest(DbSchemaManifest {
         version: 3,
         driver: config.driver.as_str().to_string(),
         transport: config.transport.as_str().to_string(),
         url: config.url.clone().map(|url| redact_db_url(&url)),
+        postgres_schema: (schema != "public").then(|| schema.to_string()),
         schema_hash: String::new(),
         types_path: default_db_types_path(),
         tables: postgres_schema_tables_from_value(&columns, &relations)?,
@@ -3229,7 +3275,7 @@ left join pg_catalog.pg_type column_type
   and column_type.typnamespace = column_namespace.oid
 left join pg_catalog.pg_type element_type
   on element_type.oid = column_type.typelem
-where c.table_schema = 'public'
+where c.table_schema::text = $1
   and t.table_type in ('BASE TABLE', 'VIEW')
   and c.table_name <> '_axonyx_migrations'
 order by c.table_name, c.ordinal_position
@@ -3279,7 +3325,7 @@ join pg_catalog.pg_class target_table
 join pg_catalog.pg_namespace target_schema
   on target_schema.oid = target_table.relnamespace
 where constraint_row.contype = 'f'
-  and source_schema.nspname = 'public'
+  and source_schema.nspname::text = $1
 order by source_table.relname, constraint_row.conname
 "#;
 
@@ -3736,7 +3782,7 @@ fn validate_db_schema_types(schema: &DbSchemaManifest) -> Result<()> {
                     );
                 }
             }
-            if relation.target_schema == "public" {
+            if relation.target_schema == schema.postgres_schema.as_deref().unwrap_or("public") {
                 let target = resources
                     .get(relation.target_table.as_str())
                     .with_context(|| {
@@ -10465,9 +10511,7 @@ fn collect_db_join_contract_diagnostic(
             .map(|(source, target)| (source.as_str(), target.as_str()))
             .collect::<Vec<_>>();
         relation_pairs.sort_unstable();
-        relation.target_schema == "public"
-            && relation.target_table == join.collection
-            && relation_pairs == requested_pairs
+        relation.target_table == join.collection && relation_pairs == requested_pairs
     }) {
         return;
     }
@@ -10659,7 +10703,6 @@ struct DbResourceContract {
 #[derive(Debug, Clone)]
 struct DbRelationContract {
     columns: Vec<String>,
-    target_schema: String,
     target_table: String,
     target_columns: Vec<String>,
 }
@@ -10723,6 +10766,7 @@ impl DbResourceCatalog {
 fn collect_project_database_resources(root: &Path) -> Result<DbResourceCatalog> {
     if let Some(schema) = read_db_schema_manifest(root)? {
         let driver = schema.driver.clone();
+        let postgres_schema = schema.postgres_schema.as_deref().unwrap_or("public");
         return Ok(DbResourceCatalog {
             resources: schema
                 .tables
@@ -10731,9 +10775,9 @@ fn collect_project_database_resources(root: &Path) -> Result<DbResourceCatalog> 
                     let relations = table
                         .relations
                         .into_iter()
+                        .filter(|relation| relation.target_schema == postgres_schema)
                         .map(|relation| DbRelationContract {
                             columns: relation.columns,
-                            target_schema: relation.target_schema,
                             target_table: relation.target_table,
                             target_columns: relation.target_columns,
                         })
@@ -27494,6 +27538,7 @@ sqlite_busy_timeout_ms = 700
             driver: "postgres".to_string(),
             transport: "direct".to_string(),
             url: None,
+            postgres_schema: None,
             schema_hash: String::new(),
             types_path: default_db_types_path(),
             tables,
@@ -27576,6 +27621,7 @@ sqlite_busy_timeout_ms = 700
             driver: "postgres".to_string(),
             transport: "direct".to_string(),
             url: None,
+            postgres_schema: None,
             schema_hash: String::new(),
             types_path: default_db_types_path(),
             tables,
@@ -27616,6 +27662,7 @@ sqlite_busy_timeout_ms = 700
             driver: "postgres".to_string(),
             transport: "direct".to_string(),
             url: None,
+            postgres_schema: None,
             schema_hash: String::new(),
             types_path: default_db_types_path(),
             tables: postgres_schema_tables_from_value(&columns, &relations)
@@ -27721,6 +27768,7 @@ query loadPosts()
         let relation_name = format!("axonyx_schema_author_fk_{suffix}");
         let status_type = format!("axonyx_schema_status_{suffix}");
         let price_domain = format!("axonyx_schema_price_{suffix}");
+        let custom_schema = format!("axonyx_schema_scope_{suffix}");
         let migration = ax_backend_runtime::AxMigration {
             version: format!("99999997_{suffix}"),
             name: "postgres_scalar_schema".to_string(),
@@ -27749,10 +27797,20 @@ query loadPosts()
                      references \"{parent_table}\" (tenant_id, id)
                      on update cascade
                      on delete restrict
-                 );"
+                 );
+                 create schema \"{custom_schema}\";
+                 create table \"{custom_schema}\".authors (id bigint primary key);
+                 create table \"{custom_schema}\".posts (
+                   author_id bigint references \"{custom_schema}\".authors(id)
+                 );
+                 create table \"{custom_schema}\"._axonyx_migrations (id bigint);"
             ),
             down_sql: format!(
-                "drop table \"{table_name}\";
+                "drop table \"{custom_schema}\".posts;
+                 drop table \"{custom_schema}\".authors;
+                 drop table \"{custom_schema}\"._axonyx_migrations;
+                 drop schema \"{custom_schema}\";
+                 drop table \"{table_name}\";
                  drop table \"{parent_table}\";
                  drop domain \"{price_domain}\";
                  drop type \"{status_type}\";"
@@ -27787,6 +27845,7 @@ query loadPosts()
                 Some(&url),
                 Path::new(".axonyx/db/postgres-schema.json"),
                 Path::new("app/generated/postgres-db.ax"),
+                None,
             )?;
             assert_eq!(pull.schema.driver, "postgres");
             assert_eq!(pull.schema.version, 3);
@@ -27834,6 +27893,44 @@ query loadPosts()
                 "export type {enum_contract} = \"draft\" | \"published\""
             )));
             assert!(generated.contains("amount: Decimal"));
+
+            let pull = collect_db_pull_report(
+                &root,
+                Some(&url),
+                Path::new(".axonyx/db/schema.json"),
+                Path::new("app/generated/db.ax"),
+                Some(&custom_schema),
+            )?;
+            assert_eq!(
+                pull.schema.postgres_schema.as_deref(),
+                Some(custom_schema.as_str())
+            );
+            assert_eq!(
+                pull.schema
+                    .tables
+                    .iter()
+                    .map(|table| table.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["authors", "posts"]
+            );
+            assert_eq!(
+                pull.schema.tables[1].relations[0].target_schema,
+                custom_schema
+            );
+            assert!(fs::read_to_string(root.join("app/generated/db.ax"))?
+                .contains("export type PostsRow"));
+            let check = collect_db_check_report(&root, Some(&url))?;
+            assert!(check.ok, "{check:?}");
+            assert_eq!(check.tables, ["authors", "posts"]);
+            let invalid = collect_db_pull_report(
+                &root,
+                Some(&url),
+                Path::new(".axonyx/db/missing.json"),
+                Path::new("app/generated/missing.ax"),
+                Some(&format!("{custom_schema}_missing")),
+            );
+            assert!(invalid.is_err());
+            assert!(!root.join(".axonyx/db/missing.json").exists());
             Ok(())
         })();
 
@@ -27869,6 +27966,7 @@ query loadPosts()
             Some(&db_path.to_string_lossy()),
             Path::new(".axonyx/db/schema.json"),
             Path::new("app/generated/db.ax"),
+            None,
         )
         .expect("db pull should write schema");
 
@@ -27935,6 +28033,7 @@ query loadPosts()
             Some(&db_path.to_string_lossy()),
             Path::new(".axonyx/db/schema.json"),
             Path::new("app/types/database.ax"),
+            None,
         )
         .expect("db pull should succeed");
 
@@ -27975,6 +28074,7 @@ query loadPosts()
             Some(&db_path.to_string_lossy()),
             Path::new(".axonyx/db/schema.json"),
             Path::new("app/generated/db.ax"),
+            None,
         )
         .expect("db pull should succeed");
         fs::write(
@@ -28056,6 +28156,7 @@ action WriteView
             Some(&db_path.to_string_lossy()),
             Path::new(".axonyx/db/schema.json"),
             Path::new("app/generated/db.ax"),
+            None,
         )
         .expect("db pull should succeed");
         fs::write(
@@ -28147,6 +28248,7 @@ action ValidPost
             Some(&db_path.to_string_lossy()),
             Path::new(".axonyx/db/schema.json"),
             Path::new("app/generated/db.ax"),
+            None,
         )
         .expect("db pull should succeed");
 
@@ -28178,6 +28280,7 @@ action ValidPost
             Some(&db_path.to_string_lossy()),
             Path::new(".axonyx/db/schema.json"),
             Path::new("app/generated/db.ax"),
+            None,
         )
         .expect("db pull should succeed");
 
@@ -29157,6 +29260,17 @@ return ASX { <Copy>{posts}</Copy> }
         assert_eq!(args.url.as_deref(), Some("sqlite://app.db"));
         assert_eq!(args.out, PathBuf::from(".axonyx/db/schema.json"));
         assert_eq!(args.types_out, PathBuf::from("app/generated/db.ax"));
+        assert!(args.schema.is_none());
+
+        let cli = Cli::try_parse_from(["cargo-ax", "db", "pull", "--schema", "legura"])
+            .expect("custom Postgres schema should parse");
+        let Commands::Db(DbArgs {
+            command: DbCommands::Pull(args),
+        }) = cli.command
+        else {
+            panic!("expected db pull");
+        };
+        assert_eq!(args.schema.as_deref(), Some("legura"));
     }
 
     #[test]

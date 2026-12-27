@@ -490,7 +490,14 @@ Example:
 ```bash
 cargo ax db pull
 cargo ax db pull --out .axonyx/db/schema.json
+cargo ax db pull --schema legura
 ```
+
+Postgres defaults to `public`. Pass `--schema` to pull a different schema;
+`cargo ax db check` reuses the selection from the default generated manifest.
+The flag does not change database permissions or the runtime search path.
+Configure the application's Postgres role to resolve unqualified table names
+in the selected schema when running the app.
 
 Example generated contract:
 
